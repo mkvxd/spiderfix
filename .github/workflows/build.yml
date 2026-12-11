@@ -1,0 +1,201 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Imagem fixa: toolset estavel entre runs (/Brepro reprodutivel).
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+
+      - name: Build proxy
+        shell: powershell
+        run: .\scripts\build_spider_proxy.ps1
+
+      - name: Check version consistency
+        shell: powershell
+        # shell powershell do runner ja prefixa $ErrorActionPreference = 'stop'.
+        run: |
+          $rc = Get-Content src\spiderfix.rc -Raw
+          $cpp = Get-Content src\SpiderD3D12Proxy.cpp -Raw
+          if ($rc -notmatch '(?m)^\s*FILEVERSION\s+(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)') { throw "FILEVERSION ausente em src/spiderfix.rc" }
+          $rcVer = "$([int]$Matches[1]).$([int]$Matches[2]).$([int]$Matches[3])"
+          if ($cpp -notmatch '(?m)^\s*#define\s+SPIDERFIX_VERSION\s+0x([0-9A-Fa-f]{8})u') { throw "SPIDERFIX_VERSION ausente em src/SpiderD3D12Proxy.cpp" }
+          $h = $Matches[1]
+          # 0x00MMmmpp: byte alto zerado, depois major, minor, patch.
+          $cppVer = "$([Convert]::ToInt32($h.Substring(2,2),16)).$([Convert]::ToInt32($h.Substring(4,2),16)).$([Convert]::ToInt32($h.Substring(6,2),16))"
+          if ($rcVer -ne $cppVer) { throw "Versao divergente: rc=$rcVer cpp=$cppVer" }
+          Write-Output "Versao OK: $rcVer"
+
+      - name: Check reproducible build
+        shell: powershell
+        run: |
+          # O script de build recompila tudo e apaga o PDB antigo; falha dele lanca excecao.
+          $first = "first_d3d12.dll"
+          Move-Item release\d3d12.dll $first -Force
+          .\scripts\build_spider_proxy.ps1
+          $a = (Get-FileHash $first -Algorithm SHA256).Hash
+          $b = (Get-FileHash release\d3d12.dll -Algorithm SHA256).Hash
+          Remove-Item $first -Force
+          if ($a -ne $b) { throw "Build nao reprodutivel: $a != $b" }
+          Write-Output "Build reprodutivel: $a"
+
+      - name: Check exports
+        shell: powershell
+        run: |
+          # Mapa ordinal -> nome ([NONAME] quando sem nome).
+          function Get-Exports([string]$dll) {
+            $map = @{}
+            foreach ($line in (dumpbin /exports $dll)) {
+              if ($line -match '^\s+(\d+)\s+(?:[0-9A-Fa-f]+\s+)?[0-9A-Fa-f]{8}(?:\s+(\S+))?') {
+                $map[[int]$Matches[1]] = if ($Matches[2]) { $Matches[2] } else { "[NONAME]" }
+              }
+            }
+            return $map
+          }
+          $ours = Get-Exports "release\d3d12.dll"
+          $sys = Get-Exports "$env:SystemRoot\System32\d3d12.dll"
+          if ($sys.Count -eq 0) { throw "Nenhum export lido de System32\d3d12.dll" }
+          # Export de dados, nao encaminhado de proposito.
+          $skip = @("D3D12DeviceRemovedExtendedData")
+          $problems = @()
+          foreach ($ord in ($sys.Keys | Sort-Object)) {
+            $name = $sys[$ord]
+            if ($skip -contains $name) { continue }
+            if (-not $ours.ContainsKey($ord)) { $problems += "ausente: ordinal $ord $name"; continue }
+            if ($name -ne "[NONAME]" -and $ours[$ord] -ne $name) { $problems += "ordinal $ord : sistema=$name nosso=$($ours[$ord])" }
+          }
+          if (-not ($ours.Values -contains "SpiderFixVersion")) { $problems += "ausente: SpiderFixVersion" }
+          if ($problems) { $problems | ForEach-Object { Write-Output "DIFF $_" }; throw "Exports divergentes ($($problems.Count))" }
+          Write-Output "Exports OK ($($sys.Count) do sistema, $($ours.Count) nossos)"
+
+      - name: Run proxy unit tests
+        shell: powershell
+        run: .\tests\proxy_test.ps1
+
+      - name: Run smoke test
+        shell: powershell
+        run: .\tests\smoke_test.ps1
+
+      - name: Run stub test
+        shell: powershell
+        run: .\tests\stubs_test.ps1
+
+      - name: Pack release
+        shell: powershell
+        run: |
+          # Checkout novo: dist nao existe. Copy-Item de arquivo ausente falha o passo.
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item release\d3d12.dll dist
+          # Nome sem prefixo release/ para `sha256sum -c` funcionar ao lado do arquivo.
+          (Get-FileHash dist\d3d12.dll -Algorithm SHA256).Hash.ToLower() + "  d3d12.dll" |
+            Set-Content dist\SHA256SUMS.txt -Encoding Ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: spiderfix
+          path: |
+            dist/d3d12.dll
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    # Pushes seguidos da mesma tag: serializa, sem cancelar o run em andamento.
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Gate - tag igual a versao do rc
+        shell: bash
+        run: |
+          set -euo pipefail
+          line=$(grep -m1 -E '^[[:space:]]*FILEVERSION' src/spiderfix.rc | tr -d '\r')
+          [[ "$line" =~ FILEVERSION[[:space:]]+([0-9]+),[[:space:]]*([0-9]+),[[:space:]]*([0-9]+) ]] || { echo "::error::FILEVERSION ilegivel em src/spiderfix.rc"; exit 1; }
+          major=$((10#${BASH_REMATCH[1]})); minor=$((10#${BASH_REMATCH[2]})); patch=$((10#${BASH_REMATCH[3]}))
+          if [ "$patch" -eq 0 ]; then expected="v$major.$minor"; else expected="v$major.$minor.$patch"; fi
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME diverge da versao do rc (esperada $expected)"
+            exit 1
+          fi
+          echo "Tag OK: $expected"
+
+      - name: Gate - commit da tag esta em main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Commit $GITHUB_SHA da tag nao esta em origin/main"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: spiderfix
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: d3d12.dll
+
+      - name: Create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Release imutavel: nunca sobrescreve assets (sem --clobber).
+        run: |
+          set -euo pipefail
+          files=(d3d12.dll SHA256SUMS.txt)
+          # Retry so para falha transitoria; pula assets ja enviados.
+          upload() {
+            for i in 1 2 3; do
+              have=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+              todo=()
+              for f in "${files[@]}"; do grep -qxF "$f" <<< "$have" || todo+=("$f"); done
+              [ "${#todo[@]}" -eq 0 ] && return 0
+              if gh release upload "$GITHUB_REF_NAME" "${todo[@]}" --repo "$GITHUB_REPOSITORY"; then return 0; fi
+              echo "upload falhou (tentativa $i/3)"; sleep 10
+            done
+            return 1
+          }
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            n=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+            if [ "$n" -gt 0 ]; then
+              echo "::error::release ja publicado; crie uma tag nova"
+              exit 1
+            fi
+            upload
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --generate-notes || upload
+          fi

@@ -1,0 +1,10 @@
+release/*.dll
+release/*.exe
+*.pdb
+*.obj
+*.res
+*.exp
+*.lib
+dist/
+*.log
+.vs/
