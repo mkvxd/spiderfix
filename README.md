@@ -34,6 +34,19 @@ gh attestation verify d3d12.dll --repo mkvxd/spiderfix  # exige GitHub CLI
 
 Para desinstalar, apague a `d3d12.dll` da pasta do jogo e, se quiser, o `spiderfix.log`.
 
+## Linux (Proton)
+
+1. Copie a `d3d12.dll` para a pasta do jogo, ao lado do `Spider-Man2.exe`.
+2. Na Steam, coloque nas opções de inicialização do jogo:
+
+```
+WINEDLLOVERRIDES="d3d12=n,b" %command%
+```
+
+Não defina `VKD3D_FEATURE_LEVEL=12_1`: a DLL passa a ver uma placa 12_1 nativa e se desliga sozinha.
+
+Para confirmar que funcionou, procure no `spiderfix.log` a linha `Tentativa D3D12CreateDevice FL 12_0: HRESULT 0x00000000`.
+
 ## Requisitos
 
 - Windows 10 ou 11, 64 bits.
@@ -102,6 +115,7 @@ O build é reprodutível (`/Brepro`), trata avisos como erro e usa CRT estático
 | Jogo | Loja | Placa | Driver | Resultado |
 |---|---|---|---|---|
 | 2.810.0.0 | Steam | RX 580 2048SP | 26.12.1 | Funciona |
+| não registrada | Steam | RX 580 2048SP | Linux, Mesa 26.3.3 (RADV), proton-cachyos-slr 11.0.20261204 | Funciona |
 
 Testou em outra placa? Abra uma issue com o resultado.
 

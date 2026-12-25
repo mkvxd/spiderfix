@@ -7,7 +7,7 @@ $dll = Join-Path $repo 'release\d3d12.dll'
 
 if (-not $Case) {
     $cases = @(
-        @{ n='slowpath'; env=@{}; expect={ param($log,$r) $r -match 'SLOW hr=0x' -and $r -match 'PIX ok' } },
+        @{ n='slowpath'; env=@{}; expect={ param($log,$r) $r -match 'SLOW hr=0x' -and $r -notmatch 'SLOW hr=0x80004001' -and $r -match 'PIX ok' } },
         @{ n='log-on'; env=@{SPIDERFIX_LOG='1'}; expect={ param($log) $log -match 'D3D12CreateDevice interceptado' } },
         @{ n='log-off'; env=@{SPIDERFIX_LOG='0'}; expect={ param($log) $log -eq '<sem log>' } }
     )
