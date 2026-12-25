@@ -4,7 +4,7 @@
 
 **Marvel's Spider-Man 2 em placas de vídeo DirectX 12 com feature level 12_0.**
 
-![Versão](https://img.shields.io/badge/vers%C3%A3o-1.0-2ea44f)
+![Versão](https://img.shields.io/badge/vers%C3%A3o-1.1-2ea44f)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows&logoColor=white)
 ![Testado](https://img.shields.io/badge/testado-RX%20580-ED1C24?logo=amd&logoColor=white)
 

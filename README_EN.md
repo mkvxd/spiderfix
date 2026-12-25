@@ -4,7 +4,7 @@
 
 **Marvel's Spider-Man 2 on DirectX 12 feature level 12_0 graphics cards.**
 
-![Version](https://img.shields.io/badge/version-1.0-2ea44f)
+![Version](https://img.shields.io/badge/version-1.1-2ea44f)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows&logoColor=white)
 ![Tested](https://img.shields.io/badge/tested-RX%20580-ED1C24?logo=amd&logoColor=white)
 

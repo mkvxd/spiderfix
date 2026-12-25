@@ -36,7 +36,7 @@
 #define DXGI_ERROR_UNSUPPORTED 0x887A0004L
 #endif
 
-#define SPIDERFIX_VERSION 0x00010000u // v1.0.0
+#define SPIDERFIX_VERSION 0x00010100u // v1.1.0
 
 using D3D12CreateDevice_t = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 using MessageBoxA_t = int(WINAPI*)(HWND, LPCSTR, LPCSTR, UINT);
