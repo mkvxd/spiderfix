@@ -3,6 +3,8 @@
 // esta em g_bad, e responde feature levels ate g_fakeMaxFl.
 #include "../src/SpiderD3D12Proxy.cpp"
 
+#include <atomic>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -60,8 +62,10 @@ static D3D12_SHADER_BYTECODE Code(const std::vector<unsigned char>& v) {
 // ---- Driver falso ----
 static D3D_FEATURE_LEVEL g_fakeMaxFl = D3D_FEATURE_LEVEL_12_0;
 static const void* g_bad = nullptr;
-static int g_psoCalls = 0;
-static bool g_lastPsoHadPs = false;
+static bool g_badAll = false; // recusa qualquer PS depth-only (caso com threads)
+static std::atomic<int> g_psoCalls{0};
+static std::atomic<bool> g_lastPsoHadPs{false};
+static std::vector<unsigned char> g_lastStream; // ultimo stream que chegou ao driver
 static int g_streamCalls = 0;
 static int g_libCalls = 0;
 static int g_cfsBCalls = 0;
@@ -69,7 +73,7 @@ static char g_fakeObject = 0; // PSO/objeto devolvido pelos fakes
 
 static void SetBad(const void* p) { g_bad = p; }
 
-static bool IsBad(const void* p) { return p && p == g_bad; }
+static bool IsBad(const void* p) { return p && (g_badAll || p == g_bad); }
 
 // Driver falso: recusa depth-only cujo PS esta em g_bad; senao devolve g_fakeObject.
 static HRESULT FakePso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, void** pp) {
@@ -147,6 +151,7 @@ static HRESULT STDMETHODCALLTYPE FakeCreateStream(FakeDevice*, const D3D12_PIPEL
     REFIID, void** pp) {
     ++g_streamCalls;
     const unsigned char* p = static_cast<const unsigned char*>(d->pPipelineStateSubobjectStream);
+    g_lastStream.assign(p, p + d->SizeInBytes);
     for (SIZE_T off = 0; off + 16 <= d->SizeInBytes; off += 8) {
         int type = 0;
         memcpy(&type, p + off, 4);
@@ -164,6 +169,7 @@ static HRESULT STDMETHODCALLTYPE FakeCreateStream(FakeDevice*, const D3D12_PIPEL
 class FakeLib : public ID3D12PipelineLibrary1 {
 public:
     LONG ref = 1;
+    int destroys = 0; // quantas vezes a contagem chegou a zero
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12PipelineLibrary) ||
             riid == __uuidof(ID3D12PipelineLibrary1)) {
@@ -175,7 +181,13 @@ public:
         return E_NOINTERFACE;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&ref)); }
-    ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(InterlockedDecrement(&ref)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG c = InterlockedDecrement(&ref);
+        if (c == 0) {
+            ++destroys;
+        }
+        return static_cast<ULONG>(c);
+    }
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
@@ -191,8 +203,11 @@ public:
         REFIID, void**) override { return E_NOTIMPL; }
     SIZE_T STDMETHODCALLTYPE GetSerializedSize() override { return 0; }
     HRESULT STDMETHODCALLTYPE Serialize(void*, SIZE_T) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE LoadPipeline(LPCWSTR, const D3D12_PIPELINE_STATE_STREAM_DESC*,
-        REFIID, void**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LoadPipeline(LPCWSTR, const D3D12_PIPELINE_STATE_STREAM_DESC* d,
+        REFIID riid, void** pp) override {
+        ++g_libCalls;
+        return FakeCreateStream(nullptr, d, riid, pp);
+    }
 };
 static FakeLib g_fakeLib;
 
@@ -439,6 +454,13 @@ static void TestGraphicsPso() {
     CHECK(hr == S_OK && g_psoCalls == 2 && LogHas("ROV=nao"),
         "E2: PS sem ROV recusado tambem e refeito (jogo vivo) e o log marca ROV=nao");
 
+    // Sem ROV a recusa nao e motivo para lembrar: quando o driver passa a
+    // aceitar, o shader volta a rodar.
+    SetBad(nullptr);
+    g_psoCalls = 0;
+    hr = CallGps(DepthDesc(g_noRov));
+    CHECK(hr == S_OK && g_psoCalls == 1 && g_lastPsoHadPs, "PS sem ROV recusado uma vez volta a ser criado COM PS");
+
     SetBad(g_noInfo.data());
     g_psoCalls = 0;
     hr = CallGps(DepthDesc(g_noInfo));
@@ -489,6 +511,15 @@ static void TestPipelineLibrary() {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = DepthDesc(g_rov);
     hr = wrapped->LoadGraphicsPipeline(L"y", &d, __uuidof(ID3D12PipelineState), &out);
     CHECK(hr == S_OK && g_libCalls == 2, "biblioteca refaz depth-only recusado sem PS");
+
+    static std::vector<unsigned char> streamPs = MakeDxbc(0xD0, true, kRovFlag);
+    SetBad(streamPs.data());
+    StreamNoRt s = MakeStreamNoRt(streamPs);
+    D3D12_PIPELINE_STATE_STREAM_DESC sd { sizeof(s), &s };
+    g_libCalls = 0;
+    hr = static_cast<ID3D12PipelineLibrary1*>(wrapped)->LoadPipeline(L"z", &sd,
+        __uuidof(ID3D12PipelineState), &out);
+    CHECK(hr == S_OK && g_libCalls == 2, "biblioteca refaz stream depth-only recusado sem PS");
     wrapped->Release();
 }
 
@@ -520,6 +551,228 @@ static void TestUnknownVtable() {
     CHECK(hr == E_FAIL && g_cfsBCalls == 0, "E6: sem maioria entre varias tabelas a chamada e recusada");
 }
 
+// ---- Terceiro copia a vtable ja patchada e poe o hook dele no slot 10 ----
+static void* g_vtCopy[64];
+static void* g_vtRestored[64];
+static void* g_vtOrphan[64];
+static FakeDevice g_devCopy = { g_vtCopy, 1 };
+static FakeDevice g_devRestored = { g_vtRestored, 1 };
+static FakeDevice g_devOrphan = { g_vtOrphan, 1 };
+static CreateGraphicsPipelineState_t g_thirdNext = nullptr;
+static int g_thirdCalls = 0;
+static int g_thirdDepth = 0;
+
+static HRESULT STDMETHODCALLTYPE ThirdPartyGps(ID3D12Device* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,
+    REFIID riid, void** pp) {
+    ++g_thirdCalls;
+    if (g_thirdDepth > 2) {
+        return E_ABORT; // Recursao: falha o teste em vez de estourar a pilha.
+    }
+    ++g_thirdDepth;
+    HRESULT hr = g_thirdNext(self, d, riid, pp);
+    --g_thirdDepth;
+    return hr;
+}
+
+static HRESULT CallSlot10(void** vt, FakeDevice* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
+    void* out = nullptr;
+    auto fn = reinterpret_cast<CreateGraphicsPipelineState_t>(vt[10]);
+    return fn(reinterpret_cast<ID3D12Device*>(dev), &d, __uuidof(ID3D12PipelineState), &out);
+}
+
+static void TestCopiedVtable() {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS opts {};
+    UINT optsSize = static_cast<UINT>(sizeof(opts));
+
+    memcpy(g_vtCopy, g_vtA, sizeof(g_vtCopy));
+    g_thirdNext = reinterpret_cast<CreateGraphicsPipelineState_t>(g_vtCopy[10]);
+    g_vtCopy[10] = reinterpret_cast<void*>(&ThirdPartyGps);
+    PatchDeviceMethods(reinterpret_cast<IUnknown*>(&g_devCopy));
+    SetBad(nullptr);
+    g_psoCalls = 0;
+    HRESULT hr = CallSlot10(g_vtCopy, &g_devCopy, DepthDesc(g_noInfo));
+    CHECK(hr == S_OK && g_thirdCalls == 1 && g_psoCalls == 1,
+        "vtable copiada com hook de terceiro: sem recursao, chega ao driver uma vez");
+    hr = CallCfs(g_vtCopy, &g_devCopy, D3D12_FEATURE_D3D12_OPTIONS, &opts, optsSize);
+    CHECK(hr == S_OK, "vtable copiada com hook de terceiro: CheckFeatureSupport segue funcionando");
+
+    memcpy(g_vtRestored, g_vtA, sizeof(g_vtRestored));
+    g_vtRestored[10] = reinterpret_cast<void*>(&FakeCreateGps);
+    PatchDeviceMethods(reinterpret_cast<IUnknown*>(&g_devRestored));
+    SetBad(g_rov.data());
+    g_psoCalls = 0;
+    hr = CallSlot10(g_vtRestored, &g_devRestored, DepthDesc(g_rov));
+    CHECK(hr == S_OK && g_psoCalls >= 1 && !g_lastPsoHadPs,
+        "vtable copiada com slot 10 restaurado: retry depth-only volta a valer");
+    hr = CallCfs(g_vtRestored, &g_devRestored, D3D12_FEATURE_D3D12_OPTIONS, &opts, optsSize);
+    CHECK(hr == S_OK, "vtable copiada com slot 10 restaurado: CheckFeatureSupport segue funcionando");
+
+    // Copia sem maioria com nenhuma registrada: nao adivinha, nao patcha.
+    memcpy(g_vtOrphan, g_vtA, sizeof(g_vtOrphan));
+    for (int s = 0; s < 44; ++s) {
+        if (s > 2 && s != 10 && s != 13) {
+            g_vtOrphan[s] = reinterpret_cast<void*>(&ThirdPartyQI);
+        }
+    }
+    g_vtOrphan[10] = reinterpret_cast<void*>(&FakeCreateGps);
+    size_t before = g_vhookCount.load();
+    PatchDeviceMethods(reinterpret_cast<IUnknown*>(&g_devOrphan));
+    CHECK(g_vhookCount.load() == before && g_vtOrphan[10] == reinterpret_cast<void*>(&FakeCreateGps),
+        "vtable com nossos hooks e sem original conhecido nao e registrada nem patchada");
+}
+
+static void TestPipelineLibraryRefs() {
+    LONG keep = g_fakeLib.ref;
+    g_fakeLib.ref = 0; // A unica referencia do real passa a ser a do chamador.
+    g_fakeLib.destroys = 0;
+    void* lib = nullptr;
+    auto create = reinterpret_cast<CreatePipelineLibrary_t>(g_vtA[44]);
+    create(reinterpret_cast<ID3D12Device*>(&g_devA), nullptr, 0, __uuidof(ID3D12PipelineLibrary), &lib);
+    if (!lib) {
+        CHECK(false, "setup: biblioteca para contagem de referencias");
+        return;
+    }
+    auto* wrapped = static_cast<ID3D12PipelineLibrary*>(lib);
+    const IID iids[] = { __uuidof(IUnknown), __uuidof(ID3D12Object), __uuidof(ID3D12DeviceChild),
+        __uuidof(ID3D12PipelineLibrary), __uuidof(ID3D12PipelineLibrary1) };
+    bool same = true;
+    for (const IID& iid : iids) {
+        void* q = nullptr;
+        same = wrapped->QueryInterface(iid, &q) == S_OK && q == lib && same;
+    }
+    ULONG c = 0;
+    for (size_t i = 0; i < sizeof(iids) / sizeof(iids[0]); ++i) {
+        c = wrapped->Release();
+    }
+    CHECK(same && c == 1 && g_fakeLib.destroys == 0, "QI da biblioteca devolve o wrapper e conta uma ref por vez");
+    c = wrapped->Release();
+    CHECK(c == 0 && g_fakeLib.destroys == 1 && g_fakeLib.ref == 0,
+        "ultimo Release da biblioteca solta o objeto real uma unica vez");
+    g_fakeLib.ref = keep;
+}
+
+static void* g_vtNative[64];
+static FakeDevice g_devNative = { g_vtNative, 1 };
+
+static void TestNative121Bypass() {
+    // A sonda e guardada por adaptador: esvazia o cache para o falso 12_1 ser
+    // consultado e devolve o estado depois.
+    size_t probes = g_probeCount;
+    AdapterProbe first = g_probes[0];
+    g_probeCount = 0;
+    g_fakeMaxFl = D3D_FEATURE_LEVEL_12_1;
+    FillVtable(g_vtNative, reinterpret_cast<void*>(&FakeStubA), reinterpret_cast<void*>(&FakeCfsA));
+    g_nextDevice = &g_devNative;
+    void* dev = nullptr;
+    HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_1, __uuidof(ID3D12Device), &dev);
+    CHECK(hr == S_OK && dev == &g_devNative &&
+        g_vtNative[10] == reinterpret_cast<void*>(&FakeCreateGps) &&
+        g_vtNative[13] == reinterpret_cast<void*>(&FakeCfsA) &&
+        g_vtNative[44] == reinterpret_cast<void*>(&FakeCreateLib) &&
+        g_vtNative[47] == reinterpret_cast<void*>(&FakeCreateStream),
+        "placa 12_1 nativa: device entregue sem nenhum hook na vtable");
+    g_probes[0] = first;
+    g_probeCount = probes;
+    g_fakeMaxFl = D3D_FEATURE_LEVEL_12_0;
+    g_nextDevice = &g_devA;
+}
+
+static void TestStreamRebuild() {
+    static std::vector<unsigned char> ps = MakeDxbc(0xC0, true, kRovFlag);
+    SetBad(ps.data());
+    StreamRt0 s = MakeStreamRt0(ps);
+    HRESULT hr = CallStream(s);
+    const unsigned char* o = reinterpret_cast<const unsigned char*>(&s);
+    std::vector<unsigned char> want(o, o + offsetof(StreamRt0, ps));
+    want.insert(want.end(), o + offsetof(StreamRt0, dsv), o + sizeof(s));
+    CHECK(hr == S_OK && g_lastStream == want, "retry de stream manda o original menos exatamente o subobjeto PS");
+}
+
+// ---- Varias threads criando PSO depth-only pelos hooks ----
+static const int kThreads = 8;
+static const int kShared = 8;
+static const int kOwn = 4;
+static const int kRounds = 20;
+static HANDLE g_go = nullptr;
+
+struct Worker {
+    std::vector<std::vector<unsigned char>>* shared;
+    std::vector<std::vector<unsigned char>> own;
+    int failures;
+};
+
+static DWORD WINAPI PsoWorker(void* arg) {
+    Worker* w = static_cast<Worker*>(arg);
+    WaitForSingleObject(g_go, INFINITE);
+    for (int r = 0; r < kRounds; ++r) {
+        for (const auto& ps : *w->shared) {
+            w->failures += CallGps(DepthDesc(ps)) == S_OK ? 0 : 1;
+        }
+        for (const auto& ps : w->own) {
+            w->failures += CallGps(DepthDesc(ps)) == S_OK ? 0 : 1;
+        }
+    }
+    return 0;
+}
+
+static void TestThreadedPso() {
+    unsigned char seed = 0x80;
+    std::vector<std::vector<unsigned char>> shared;
+    for (int i = 0; i < kShared; ++i) {
+        shared.push_back(MakeDxbc(seed++, true, kRovFlag));
+    }
+    std::vector<Worker> workers(kThreads);
+    for (Worker& w : workers) {
+        w.shared = &shared;
+        w.failures = 0;
+        for (int i = 0; i < kOwn; ++i) {
+            w.own.push_back(MakeDxbc(seed++, true, kRovFlag));
+        }
+    }
+    g_badAll = true;
+    g_psoCalls = 0;
+    LONG retriesBefore = g_retryCount;
+    g_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE threads[kThreads] {};
+    for (int i = 0; i < kThreads; ++i) {
+        threads[i] = CreateThread(nullptr, 0, &PsoWorker, &workers[static_cast<size_t>(i)], 0, nullptr);
+    }
+    SetEvent(g_go);
+    WaitForMultipleObjects(kThreads, threads, TRUE, INFINITE);
+    int failures = 0;
+    for (int i = 0; i < kThreads; ++i) {
+        CloseHandle(threads[i]);
+        failures += workers[static_cast<size_t>(i)].failures;
+    }
+    CloseHandle(g_go);
+
+    // Cada chamada e um retry; a compilacao recusada so se paga na primeira vez
+    // de cada PS (no compartilhado, no maximo uma por thread que correu junto).
+    const int total = kThreads * kRounds * (kShared + kOwn);
+    const int extra = g_psoCalls - total;
+    CHECK(failures == 0 && g_retryCount - retriesBefore == total,
+        "threads: todo PSO depth-only criado e cada retry contado");
+    CHECK(extra >= kShared + kThreads * kOwn && extra <= kThreads * (kShared + kOwn),
+        "threads: PS ja recusado nao paga a compilacao condenada de novo");
+    g_badAll = false;
+}
+
+static void TestWritableProtect() {
+    auto pick = [](DWORD protect) {
+        void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, protect);
+        DWORD r = page ? WritableProtect(page) : 0;
+        if (page) {
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+        return r;
+    };
+    CHECK(pick(PAGE_EXECUTE) == PAGE_EXECUTE_READWRITE && pick(PAGE_EXECUTE_READ) == PAGE_EXECUTE_READWRITE &&
+        pick(PAGE_EXECUTE_READWRITE) == PAGE_EXECUTE_READWRITE,
+        "protecao de escrita preserva EXECUTE em pagina executavel");
+    CHECK(pick(PAGE_READONLY) == PAGE_READWRITE && pick(PAGE_READWRITE) == PAGE_READWRITE,
+        "protecao de escrita de pagina de dados e READWRITE");
+}
+
 int main() {
     FillVtable(g_vtA, reinterpret_cast<void*>(&FakeStubA), reinterpret_cast<void*>(&FakeCfsA));
     FillVtable(g_vtB, reinterpret_cast<void*>(&FakeStubB), reinterpret_cast<void*>(&FakeCfsB));
@@ -540,7 +793,13 @@ int main() {
     TestGraphicsPso();
     TestStreamPso();
     TestPipelineLibrary();
+    TestPipelineLibraryRefs();
+    TestStreamRebuild();
+    TestNative121Bypass();
+    TestThreadedPso();
     TestUnknownVtable();
+    TestCopiedVtable();
+    TestWritableProtect();
 
     std::printf("falhas=%d\n", g_failures);
     return g_failures ? 1 : 0;

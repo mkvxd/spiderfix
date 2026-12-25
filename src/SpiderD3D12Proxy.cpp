@@ -36,7 +36,7 @@
 #define DXGI_ERROR_UNSUPPORTED 0x887A0004L
 #endif
 
-#define SPIDERFIX_VERSION 0x00010000u // v1.0.0
+#define SPIDERFIX_VERSION 0x00010100u // v1.1.0
 
 using D3D12CreateDevice_t = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 using MessageBoxA_t = int(WINAPI*)(HWND, LPCSTR, LPCSTR, UINT);
@@ -314,8 +314,8 @@ static bool FirstFeatureSeen(unsigned id) {
     return (InterlockedOr64(word, bit) & bit) == 0;
 }
 
-// PS cujo PSO depth-only o driver recusou e que funcionou sem PS (tabela sem
-// lock, chave de 64 bits, 0 = vazio). Serve ao log (primeira vez de cada PS) e
+// PS com ROV cujo PSO depth-only o driver recusou e que funcionou sem PS (tabela
+// sem lock, chave de 64 bits, 0 = vazio). Serve ao log (primeira vez de cada PS) e
 // ao atalho: o mesmo PS depth-only vai direto sem PS, sem pagar de novo a
 // compilacao que o driver recusa. Repeticoes so contam; a cada 100 retries sai
 // um resumo.
@@ -617,6 +617,18 @@ extern "C" int WINAPI HookedMessageBoxExW(HWND hwnd, LPCWSTR text, LPCWSTR capti
         SuppressedResult(type) : g_originalMessageBoxExW(hwnd, text, caption, type, lang);
 }
 
+// Protecao para escrever um ponteiro em IAT ou vtable: preserva EXECUTE se a
+// pagina divide codigo (exe empacotado), senao outra thread ali daria AV.
+static DWORD WritableProtect(const void* address) {
+    MEMORY_BASIC_INFORMATION mbi {};
+    if (VirtualQuery(address, &mbi, sizeof(mbi)) >= sizeof(mbi) &&
+        (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+        return PAGE_EXECUTE_READWRITE;
+    }
+    return PAGE_READWRITE;
+}
+
 static bool PatchImport(const char* moduleName, const char* functionName, void* hook, void** original) {
     HMODULE exe = GetModuleHandleA(nullptr);
     if (!exe) {
@@ -665,16 +677,9 @@ static bool PatchImport(const char* moduleName, const char* functionName, void* 
                 continue;
             }
 
-            // Preserva EXECUTE se a pagina ja for executavel (exe empacotado).
-            MEMORY_BASIC_INFORMATION imbi {};
-            DWORD req = PAGE_READWRITE;
-            if (VirtualQuery(&thunk->u1.Function, &imbi, sizeof(imbi)) >= sizeof(imbi) &&
-                (imbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
-                    PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
-                req = PAGE_EXECUTE_READWRITE;
-            }
             DWORD oldProtect = 0;
-            if (!VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function), req, &oldProtect)) {
+            if (!VirtualProtect(&thunk->u1.Function, sizeof(thunk->u1.Function),
+                    WritableProtect(&thunk->u1.Function), &oldProtect)) {
                 return false;
             }
 
@@ -1172,10 +1177,13 @@ static bool CallWithoutPs(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, Create c
     return true;
 }
 
-// Retry que funcionou marca o PS como recusado (atalho) e loga so a primeira
-// vez de cada PS; retry que falhou loga dentro do orcamento comum.
-static bool ShouldLogRetry(HRESULT retryHr, uint64_t psKey) {
-    return SUCCEEDED(retryHr) ? RememberBadPs(psKey) : TakeBudget(&g_psoFailureLogBudget);
+// Retry que funcionou em PS com ROV marca o PS como recusado (atalho) e loga so
+// a primeira vez de cada PS. Sem ROV declarado a recusa pode nao ser do PS:
+// lembrar tiraria o shader para sempre. Esses e os retries que falharam logam
+// dentro do orcamento comum.
+static bool ShouldLogRetry(HRESULT retryHr, uint64_t psKey, const D3D12_SHADER_BYTECODE& ps) {
+    return (SUCCEEDED(retryHr) && PsUsesRov(ps) > 0) ?
+        RememberBadPs(psKey) : TakeBudget(&g_psoFailureLogBudget);
 }
 
 // Retry de biblioteca: so loga se o retry mudou o resultado. Dedupe
@@ -1184,7 +1192,7 @@ static bool ShouldLogRetry(HRESULT retryHr, uint64_t psKey) {
 static void LogLibRetry(const char* fn, HRESULT hr, HRESULT retryHr, const D3D12_SHADER_BYTECODE& ps) {
     if (retryHr != hr) {
         CountRetry();
-        if (ShouldLogRetry(retryHr, PsKey(ps))) {
+        if (ShouldLogRetry(retryHr, PsKey(ps), ps)) {
             char buf[256] {};
             std::snprintf(buf, sizeof(buf),
                 "Library %s retry without PS: original 0x%08lX retry 0x%08lX",
@@ -1235,7 +1243,7 @@ static HRESULT STDMETHODCALLTYPE HookedCreateGraphicsPipelineState(
         long long failedUs = ElapsedUs(t0);
         HRESULT retryHr = original(self, &patchedDesc, riid, ppPipelineState);
         CountRetry();
-        if (ShouldLogRetry(retryHr, psKey)) {
+        if (ShouldLogRetry(retryHr, psKey, desc->PS)) {
             char retryBuf[256] {};
             std::snprintf(
                 retryBuf,
@@ -1340,7 +1348,7 @@ static HRESULT STDMETHODCALLTYPE HookedCreatePipelineStateStream(
         HRESULT retryHr = hr;
         if (CallWithoutPs(desc, create, &retryHr)) {
             CountRetry();
-            if (ShouldLogRetry(retryHr, psKey)) {
+            if (ShouldLogRetry(retryHr, psKey, *ps)) {
                 char retryBuf[256] {};
                 std::snprintf(retryBuf, sizeof(retryBuf),
                     "Stream PSO retry without PS: original 0x%08lX (recusa levou %lld us) retry 0x%08lX PS=%zu(hash 0x%016llX) ROV=%s",
@@ -1573,6 +1581,7 @@ static void PatchDeviceMethods(IUnknown* deviceUnknown) {
     bool known = false;
     bool tableFull = false;
     bool protFail = false;
+    bool orphan = false;
     int written = 0;
     AcquireSRWLockExclusive(&g_devicePatchLock);
     size_t count = g_vhookCount.load(std::memory_order_relaxed);
@@ -1584,36 +1593,55 @@ static void PatchDeviceMethods(IUnknown* deviceUnknown) {
         }
     }
     if (!known) {
-        if (count >= kMaxVtableHooks) {
-            tableFull = true;
+        // Vtable nova que ja tem hook nosso e copia feita por terceiro: o que
+        // esta nos slots nao e original do driver (o hook dele chama o nosso,
+        // virar "original" seria recursao sem fim).
+        bool copy =
+            vtable[kCreateGraphicsPipelineStateVtableIndex] ==
+                reinterpret_cast<void*>(&HookedCreateGraphicsPipelineState) ||
+            vtable[kCheckFeatureSupportVtableIndex] ==
+                reinterpret_cast<void*>(&HookedCheckFeatureSupport) ||
+            (wantStream && vtable[kCreatePipelineStateVtableIndex] ==
+                reinterpret_cast<void*>(&HookedCreatePipelineStateStream)) ||
+            (wantLibrary && vtable[kCreatePipelineLibraryVtableIndex] ==
+                reinterpret_cast<void*>(&HookedCreatePipelineLibrary));
+        if (copy) {
+            // Pode logar com g_devicePatchLock preso: a ordem e sempre
+            // patch -> log, Log() nunca toma o lock de patch.
+            e = LookupOriginals(device);
+            orphan = !e.vtable;
+            // O CAS abaixo nao pode passar do trecho validado pelo VirtualQuery.
+            if (!wantStream) {
+                e.psoStream = nullptr;
+            }
+            if (!wantLibrary) {
+                e.libCreate = nullptr;
+            }
         } else {
-            // Slot que ja aponta para nosso hook (copia parcial de vtable feita
-            // por terceiro) nao vira "original": chamaria a si mesmo sem fim.
-            auto orig = [&](size_t idx, void* hook) -> void* {
-                return vtable[idx] == hook ? nullptr : vtable[idx];
-            };
-            e.vtable = vtable;
-            e.check = reinterpret_cast<CheckFeatureSupport_t>(orig(
-                kCheckFeatureSupportVtableIndex, reinterpret_cast<void*>(&HookedCheckFeatureSupport)));
-            e.pso = reinterpret_cast<CreateGraphicsPipelineState_t>(orig(
-                kCreateGraphicsPipelineStateVtableIndex,
-                reinterpret_cast<void*>(&HookedCreateGraphicsPipelineState)));
+            e.check = reinterpret_cast<CheckFeatureSupport_t>(vtable[kCheckFeatureSupportVtableIndex]);
+            e.pso = reinterpret_cast<CreateGraphicsPipelineState_t>(
+                vtable[kCreateGraphicsPipelineStateVtableIndex]);
             if (wantStream) {
-                e.psoStream = reinterpret_cast<CreatePipelineState_t>(orig(
-                    kCreatePipelineStateVtableIndex,
-                    reinterpret_cast<void*>(&HookedCreatePipelineStateStream)));
+                e.psoStream = reinterpret_cast<CreatePipelineState_t>(
+                    vtable[kCreatePipelineStateVtableIndex]);
             }
             if (wantLibrary) {
-                e.libCreate = reinterpret_cast<CreatePipelineLibrary_t>(orig(
-                    kCreatePipelineLibraryVtableIndex,
-                    reinterpret_cast<void*>(&HookedCreatePipelineLibrary)));
+                e.libCreate = reinterpret_cast<CreatePipelineLibrary_t>(
+                    vtable[kCreatePipelineLibraryVtableIndex]);
             }
-            // Publica antes de escrever na vtable: quem cair no hook ja acha a entrada.
-            g_vhooks[count] = e;
-            g_vhookCount.store(count + 1, std::memory_order_release);
+        }
+        if (!orphan) {
+            if (count >= kMaxVtableHooks) {
+                tableFull = true;
+            } else {
+                e.vtable = vtable;
+                // Publica antes de escrever na vtable: quem cair no hook ja acha a entrada.
+                g_vhooks[count] = e;
+                g_vhookCount.store(count + 1, std::memory_order_release);
+            }
         }
     }
-    if (!tableFull) {
+    if (!tableFull && !orphan) {
         // Mesma rotina para o patch inicial e para reaplicar: so troca slot que
         // ainda tem o ponteiro original do driver (CAS). Slot ja nosso ou de
         // outro hooker que veio depois (e nos chama) fica como esta. Cobre o
@@ -1641,7 +1669,8 @@ static void PatchDeviceMethods(IUnknown* deviceUnknown) {
             DWORD oldProtect = 0;
             SIZE_T range = sizeof(void*) * (hi - kCreateGraphicsPipelineStateVtableIndex + 1);
             if (VirtualProtect(&vtable[kCreateGraphicsPipelineStateVtableIndex],
-                    range, PAGE_READWRITE, &oldProtect)) {
+                    range, WritableProtect(&vtable[kCreateGraphicsPipelineStateVtableIndex]),
+                    &oldProtect)) {
                 for (const Slot& sl : slots) {
                     if (sl.orig && InterlockedCompareExchangePointer(
                             &vtable[sl.idx], sl.hook, sl.orig) == sl.orig) {
@@ -1659,6 +1688,9 @@ static void PatchDeviceMethods(IUnknown* deviceUnknown) {
     ReleaseSRWLockExclusive(&g_devicePatchLock);
     device->Release();
 
+    if (orphan) {
+        return; // LookupOriginals ja logou.
+    }
     if (tableFull) {
         Log("Tabela de vtables cheia, patch ignorado");
     } else if (protFail) {

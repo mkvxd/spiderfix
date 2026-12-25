@@ -93,7 +93,7 @@ Write-Host "Build OK: $Out"
 if ($WithTests) {
     # O teste inclui o .cpp da DLL: mesmas flags de aviso, sem /LD nem .def.
     $TestExe = Join-Path $OutDir "proxy_test.exe"
-    & cl.exe /nologo /EHsc /std:c++17 /Od /MT /W4 /WX /permissive- /DWIN32_LEAN_AND_MEAN `
+    & cl.exe /nologo /EHsc /std:c++17 /O2 /MT /W4 /WX /permissive- /DWIN32_LEAN_AND_MEAN `
         (Join-Path $Repo "tests\proxy_test.cpp") "/Fe:$TestExe" "/Fo:$(Join-Path $OutDir 'proxy_test.obj')" `
         /link user32.lib
     if ($LASTEXITCODE -ne 0) { throw "cl (testes) falhou: $LASTEXITCODE" }

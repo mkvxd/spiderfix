@@ -1,114 +1,114 @@
-<div align="center">
-
 # SpiderFix
 
-**Marvel's Spider-Man 2 em placas de vídeo DirectX 12 com feature level 12_0.**
+![Versão](https://img.shields.io/github/v/release/mkvxd/spiderfix?label=vers%C3%A3o&color=2ea44f)
+![Sistemas](https://img.shields.io/badge/sistemas-Windows%20%7C%20Linux-0078D4)
 
-![Versão](https://img.shields.io/badge/vers%C3%A3o-1.0-2ea44f)
-![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows&logoColor=white)
-![Testado](https://img.shields.io/badge/testado-RX%20580-ED1C24?logo=amd&logoColor=white)
+[Read in English](README_EN.md)
 
-[English](README_EN.md)
+O Marvel's Spider-Man 2 para PC exige uma placa com DirectX 12 feature level 12_1. A RX 580 para no 12_0, e o jogo se recusa a abrir nela. Fiz o SpiderFix para resolver isso.
 
-</div>
+É um arquivo só, a `d3d12.dll`, que você copia para a pasta do jogo. Funciona no Windows e no Linux com Proton. Para remover, basta apagar o arquivo.
 
-O jogo pede feature level 12_1 e não abre em placas que param no 12_0, como a Radeon RX 580. O SpiderFix é uma única `d3d12.dll` que você coloca na pasta do jogo. Ela corrige as chamadas que falham nessas placas e repassa todo o resto para o DirectX do Windows. Não tem instalador, configuração nem janela, e não altera nada fora da pasta do jogo.
+## Instalação no Windows
 
-Em placas que já suportam 12_1 a DLL percebe sozinha e não mexe em nada.
+1. Baixe a `d3d12.dll` na [página da última versão](https://github.com/mkvxd/spiderfix/releases/latest).
+2. Com o jogo fechado, copie o arquivo para a pasta onde está o `Spider-Man2.exe`.
+3. Abra o jogo normalmente.
 
-## Instalar
+Se a pasta já tiver uma `d3d12.dll` de outro mod, como o OptiScaler ou o ReShade, guarde essa cópia em outro lugar antes. Só dá para usar uma das duas.
 
-1. Feche o jogo.
-2. Baixe a `d3d12.dll` da [última versão](https://github.com/mkvxd/spiderfix/releases/latest).
-3. Copie para a pasta do jogo, ao lado do `Spider-Man2.exe`.
-4. Abra o jogo.
+## Instalação no Linux
 
-Se já existir uma `d3d12.dll` de outro mod nessa pasta (OptiScaler, ReShade instalado como d3d12), guarde-a em outro lugar antes. As duas não funcionam juntas.
+Copie a `d3d12.dll` para a pasta do jogo, como no Windows. Depois abra as propriedades do jogo na Steam e cole esta linha nas opções de inicialização:
 
-Para conferir o download (opcional):
-
-```powershell
-Get-FileHash .\d3d12.dll -Algorithm SHA256              # compare com o SHA256SUMS.txt da versão
-gh attestation verify d3d12.dll --repo mkvxd/spiderfix  # exige GitHub CLI
+```
+WINEDLLOVERRIDES="d3d12=n,b" %command%
 ```
 
-Para desinstalar, apague a `d3d12.dll` da pasta do jogo e, se quiser, o `spiderfix.log`.
+Ela manda o Proton dar preferência à DLL que está na pasta do jogo.
 
-## Requisitos
+Se você usava `VKD3D_FEATURE_LEVEL=12_1` para conseguir abrir o jogo, tire essa opção. Com ela a placa se apresenta como 12_1, e o SpiderFix se desliga quando encontra uma placa 12_1.
 
-- Windows 10 ou 11, 64 bits.
-- Placa com DirectX 12 feature level 12_0, como as Radeon RX 400 e RX 500. Só a RX 580 foi testada. Placas abaixo de 12_0 (Radeon HD 7000, R7 250, R9 270/280) não funcionam.
-- Memória virtual suficiente: o jogo chega a reservar 15 a 17 GB. Com 16 GB de RAM e o arquivo de paginação automático, ele pode fechar sozinho no carregamento. Veja [Problemas comuns](#problemas-comuns).
+## Como saber se funcionou
 
-## Opções
+Abra o jogo e procure o `spiderfix.log` na mesma pasta da DLL. As correções estão ativas se ele tiver esta mensagem:
 
-Duas variáveis de ambiente, ambas opcionais:
+```
+D3D12CreateDevice liberado pelo proxy
+```
 
-| Variável | Efeito |
-|---|---|
-| `SPIDERFIX_LOG=0` | Não grava o `spiderfix.log`. |
-| `SPIDERFIX_FORCE=1` | Aplica as correções mesmo em placa 12_1 ou superior. Serve só para diagnóstico. |
+Se aparecer `GPU nativa 12_1+: bypass, fix ignorado`, a DLL entendeu que a placa já suporta 12_1 e não fez nada. Numa RX 580 com Linux, isso quer dizer que o `VKD3D_FEATURE_LEVEL` ainda está nas opções de inicialização.
 
-## O log
+Várias linhas com `retry without PS` são normais. Cada uma é um shader que a placa recusou e a DLL contornou.
 
-A DLL grava `spiderfix.log` ao lado dela. Acima de 512 KB o arquivo vira `spiderfix.log.old` e um novo começa.
+## Se der problema
 
-| Linha | O que significa |
-|---|---|
-| `D3D12CreateDevice liberado pelo proxy` | As correções estão ativas. |
-| `GPU nativa 12_1+: bypass, fix ignorado` | A placa já suporta 12_1 e a DLL não interfere. |
-| `Depth-only PSO retry without PS ... ROV=sim` | O driver recusou um shader e a DLL refez o pipeline sem ele. É o comportamento esperado na RX 580. |
-| `Aviso GPU suprimido` | O aviso de placa incompatível do jogo foi dispensado. |
+**O jogo fecha sozinho no carregamento, no Windows.** No caso que testei, era falta de memória virtual. O jogo chega a reservar de 15 a 17 GB, e num PC com 16 GB de RAM o arquivo de paginação automático pode não dar conta. Para aumentar:
 
-## Problemas comuns
+1. Execute `sysdm.cpl` e vá em **Avançado > Desempenho > Configurações > Avançado > Memória virtual > Alterar**.
+2. Desmarque o gerenciamento automático.
+3. No disco `C:`, use 16384 MB como tamanho inicial e 32768 MB como máximo.
+4. Reinicie o PC.
 
-| Sintoma | O que fazer |
-|---|---|
-| O jogo fecha no carregamento, sem mensagem | No caso testado era falta de memória virtual. Abra `sysdm.cpl` > Avançado > Desempenho > Configurações > Avançado > Memória virtual > Alterar. Desmarque o automático e defina em `C:` tamanho inicial 16384 MB e máximo 32768 MB. Reinicie o PC. |
-| O jogo não abre depois de copiar a DLL | Procure outra `d3d12.dll` ou um proxy que também mexa no DirectX (`dxgi.dll`) na pasta do jogo. Carregadores de mod como `winmm.dll` convivem com o SpiderFix. |
-| Algum efeito visual fica incompleto | É o custo da correção de shaders, explicado em [Como funciona](#como-funciona). Sem ela o jogo trava. |
-| Trava na tela de carregamento | Último recurso: renomeie `cache.pso` para `cache.pso.disabled` na pasta do jogo e em `%APPDATA%\Insomniac Games\Marvel's Spider-Man 2`. O jogo recompila os shaders na próxima sessão, que carrega mais devagar. |
-| O `spiderfix.log` não aparece | Confira se `SPIDERFIX_LOG=0` está definida e se a pasta do jogo aceita gravação. |
+**O jogo não abre depois que a DLL foi copiada.** Veja se há na pasta outro mod que intercepta o DirectX, como uma `dxgi.dll`. Carregadores de mods que usam `winmm.dll` não atrapalham.
 
-Se o problema continuar, abra uma [issue](https://github.com/mkvxd/spiderfix/issues) e anexe o `spiderfix.log`.
+**A tela de carregamento trava.** Se nada mais resolver, renomeie o `cache.pso` para `cache.pso.disabled` na pasta do jogo e em `%APPDATA%\Insomniac Games\Marvel's Spider-Man 2`. O carregamento seguinte demora mais, porque o jogo compila os shaders de novo.
+
+**Um efeito visual aparece incompleto.** É o preço de contornar os shaders recusados. A explicação está em [Como funciona](#como-funciona).
+
+**O `spiderfix.log` não foi criado.** Ou o jogo não carregou a DLL, ou a pasta não permite gravação, ou a variável `SPIDERFIX_LOG=0` está definida.
+
+Se continuar, abra uma [issue](https://github.com/mkvxd/spiderfix/issues) e anexe o `spiderfix.log`.
+
+## Em quais placas funciona
+
+| Jogo | Loja | Placa | Sistema | Resultado |
+|---|---|---|---|---|
+| 2.810.0.0 | Steam | RX 580 2048SP | Windows 10/11, AMD Software: Adrenalin Edition 26.12.1 | ✅ |
+| 2.810.0.0 | Steam | RX 580 2048SP | Linux, Mesa 26.3.3 (RADV), proton-cachyos-slr 11.0.20261204 | ✅ |
+
+Só testei na RX 580. As outras Radeon RX 400 e RX 500 também são 12_0, então são as próximas candidatas. Se você testar em alguma, conte o resultado numa issue.
+
+Placas abaixo de 12_0, como as Radeon HD 7000, R7 250 e R9 270/280, não funcionam. Quem já tem uma placa 12_1 não precisa do SpiderFix. No Windows, o sistema precisa ser o 10 ou o 11 de 64 bits.
 
 ## Como funciona
 
-| Parte | O que a DLL faz |
-|---|---|
-| Detecção | Pergunta ao driver se a placa escolhida pelo jogo suporta 12_1. Se suportar, repassa tudo sem nenhuma correção. |
-| Criação do device | Cria o device em 12_0 quando o jogo pede 12_1. Placas abaixo de 12_0 recebem o erro do driver em vez de um device que travaria depois. |
-| Consulta de recursos | Quando o jogo pergunta se a placa suporta 12_1 (sem aceitar 12_0 na mesma pergunta), responde 12_0, e só se a placa chega mesmo a 12_0. Nenhum outro recurso é falsificado. |
-| Shaders recusados | A RX 580 recusa pipelines de profundidade cujo pixel shader usa ROV (rasterizer ordered views). Devolver esse erro trava o jogo com `0x887A0006`. A DLL refaz o pipeline sem o pixel shader e lembra o shader, para não repetir a chamada recusada. Nos testes, todos os 85 shaders recusados usavam ROV. O custo é perder o que esse passe escreveria, o que pode deixar algum efeito incompleto. |
-| Aviso do jogo | Dispensa o popup de placa incompatível nos 3 primeiros minutos. Nunca esconde avisos de crash, de device removido ou de falta de memória. |
-| Overlays | Se um overlay copia a tabela de funções do device, a DLL reconhece a tabela pela maioria das funções e continua funcionando. |
-| Resto do DirectX | Todas as outras funções vão direto para a DLL do Windows. |
+Quando o jogo pede um device 12_1, a DLL pergunta ao driver se a placa chega lá. Se chegar, ela sai do caminho. Se não, cria o device em 12_0 e dá essa mesma resposta quando o jogo consulta o suporte a 12_1. Os outros recursos da placa são informados como são: se a DLL inventasse um, o jogo tentaria usá-lo e travaria.
+
+Depois vêm os shaders. A RX 580 não tem ROV (rasterizer ordered views), e o driver recusa os pipelines de profundidade cujo pixel shader depende disso. Se esse erro chegar ao jogo, ele trava com `0x887A0006`. Por isso a DLL refaz o pipeline sem o pixel shader. O jogo segue, mas perde o que aquele shader escreveria, e daí pode sair um efeito incompleto. Nos meus testes, todos os shaders recusados usavam ROV: 85 no Windows e 48 no Linux.
+
+O jogo também mostra um aviso de placa incompatível. A DLL dispensa esse aviso nos três primeiros minutos, mas deixa passar mensagens de crash, de device removido e de falta de memória.
+
+As demais funções do DirectX vão direto para a `d3d12.dll` do sistema.
+
+Há duas variáveis de ambiente, e nenhuma é necessária para jogar. `SPIDERFIX_LOG=0` desliga o log. `SPIDERFIX_FORCE=1` aplica as correções até em placas 12_1 e só serve para diagnóstico. Quando o log passa de 512 KB, ele vira `spiderfix.log.old` e um novo começa.
+
+## Antivírus e segurança
+
+A DLL não acessa a rede, e o único arquivo que ela grava é o log. Mesmo assim, alguns antivírus acusam falso positivo, porque ela não é assinada e altera a tabela de importação do jogo para dispensar o aviso.
+
+Antes de criar uma exclusão, confira se o arquivo é o original:
+
+```powershell
+Get-FileHash .\d3d12.dll -Algorithm SHA256
+gh attestation verify d3d12.dll --repo mkvxd/spiderfix
+```
+
+O hash precisa ser igual ao do `SHA256SUMS.txt` publicado junto com a versão. O segundo comando exige o GitHub CLI e confirma que o arquivo saiu do build deste repositório. Se for criar a exclusão, limite-a à pasta do jogo.
 
 ## Compilar
 
-Instale o Visual Studio 2022 ou mais novo, ou o Build Tools, com **Desenvolvimento para desktop com C++** (MSVC x64 e Windows 11 SDK). Num PowerShell x64:
+Você precisa do Visual Studio 2022 ou mais novo (o Build Tools também serve) com a carga de trabalho **Desenvolvimento para desktop com C++**, que inclui o MSVC x64 e o SDK do Windows 11. Num PowerShell x64:
 
 ```powershell
 .\scripts\build_spider_proxy.ps1   # gera release\d3d12.dll
-.\tests\proxy_test.ps1             # testes unitários com driver falso, sem GPU
-.\tests\smoke_test.ps1             # carrega a DLL e cria um device de verdade
-.\tests\stubs_test.ps1             # repasse das funções e opção de log
+.\tests\proxy_test.ps1             # testes unitários, não precisa de GPU
+.\tests\smoke_test.ps1             # carrega a DLL e cria um device real
+.\tests\stubs_test.ps1             # testa o repasse das funções e o log
 ```
 
-O build é reprodutível (`/Brepro`), trata avisos como erro e usa CRT estático: não depende de nenhum redistributable.
-
-## Testado em
-
-| Jogo | Loja | Placa | Driver | Resultado |
-|---|---|---|---|---|
-| 2.810.0.0 | Steam | RX 580 2048SP | 26.12.1 | Funciona |
-
-Testou em outra placa? Abra uma issue com o resultado.
-
-## Segurança
-
-A DLL não é assinada e altera a tabela de importação do jogo para dispensar o aviso, por isso alguns antivírus acusam falso positivo. Confira o hash e o atestado do download antes de criar uma exclusão, e crie a exclusão só para a pasta do jogo. A DLL não acessa a rede e só grava o próprio log.
+O mesmo código gera sempre o mesmo binário, desde que a versão do compilador seja a mesma.
 
 ## Licença
 
-MIT, veja [LICENSE](LICENSE). Projeto não oficial, sem vínculo com Insomniac, Nixxes, Sony ou AMD.
+[MIT](LICENSE). Este é um projeto de fã, sem vínculo com Insomniac, Nixxes, Sony ou AMD.
